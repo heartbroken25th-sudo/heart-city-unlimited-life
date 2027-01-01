@@ -1,13 +1,15 @@
 #include "native-renderer.h"
 #include "engine/math/math3d.h"
+#include "engine/scene/camera.h"
 
 #include <jni.h>
+#include <atomic>
 #include <cstddef>
 #include <vector>
 
 namespace {
 
-// GPU handles (reset and rebuilt on every onSurfaceCreated).
+// GPU handles
 GLuint gProgram = 0;
 GLuint gVao = 0;
 GLuint gVbo = 0;
@@ -16,9 +18,15 @@ GLint  gMvpLocation = -1;
 GLint  gViewportWidth = 0;
 GLint  gViewportHeight = 0;
 
-GLsizei gGridVertexCount = 0;
-GLsizei gPyramidVertexCount = 0;
 GLsizei gTotalVertexCount = 0;
+
+hc::Camera gCamera;
+
+// Thread-safe touch input accumulation.
+// Touch events come from the UI thread; consumed on the GL thread.
+std::atomic<float> gPendingYawDelta{0.0f};
+std::atomic<float> gPendingPitchDelta{0.0f};
+std::atomic<float> gPendingZoomDelta{0.0f};
 
 // Shaders: #version 300 es MUST start at byte 0.
 const char* kVertexShaderSource =
@@ -112,11 +120,70 @@ void pushVertex(std::vector<GLfloat>& data, const hc::Vec3& p, const hc::Vec3& c
     data.push_back(c.z);
 }
 
-void pushLine(std::vector<GLfloat>& data,
-              const hc::Vec3& a, const hc::Vec3& b,
-              const hc::Vec3& color) {
+// Adds two triangles (a,b,c) and (a,c,d). Counter-clockwise when viewed
+// from the side the face normal points toward.
+void addQuad(std::vector<GLfloat>& data,
+             const hc::Vec3& a, const hc::Vec3& b,
+             const hc::Vec3& c, const hc::Vec3& d,
+             const hc::Vec3& color) {
     pushVertex(data, a, color);
     pushVertex(data, b, color);
+    pushVertex(data, c, color);
+    pushVertex(data, a, color);
+    pushVertex(data, c, color);
+    pushVertex(data, d, color);
+}
+
+// Adds a full box: 6 faces, 12 triangles.
+void addBox(std::vector<GLfloat>& data,
+            const hc::Vec3& center, const hc::Vec3& size,
+            const hc::Vec3& color) {
+    float hx = size.x * 0.5f;
+    float hy = size.y * 0.5f;
+    float hz = size.z * 0.5f;
+    float cx = center.x, cy = center.y, cz = center.z;
+
+    // +Y (top)
+    addQuad(data,
+        hc::Vec3(cx - hx, cy + hy, cz + hz),
+        hc::Vec3(cx + hx, cy + hy, cz + hz),
+        hc::Vec3(cx + hx, cy + hy, cz - hz),
+        hc::Vec3(cx - hx, cy + hy, cz - hz), color);
+
+    // -Y (bottom)
+    addQuad(data,
+        hc::Vec3(cx - hx, cy - hy, cz - hz),
+        hc::Vec3(cx + hx, cy - hy, cz - hz),
+        hc::Vec3(cx + hx, cy - hy, cz + hz),
+        hc::Vec3(cx - hx, cy - hy, cz + hz), color);
+
+    // +Z (front)
+    addQuad(data,
+        hc::Vec3(cx - hx, cy - hy, cz + hz),
+        hc::Vec3(cx + hx, cy - hy, cz + hz),
+        hc::Vec3(cx + hx, cy + hy, cz + hz),
+        hc::Vec3(cx - hx, cy + hy, cz + hz), color);
+
+    // -Z (back)
+    addQuad(data,
+        hc::Vec3(cx + hx, cy - hy, cz - hz),
+        hc::Vec3(cx - hx, cy - hy, cz - hz),
+        hc::Vec3(cx - hx, cy + hy, cz - hz),
+        hc::Vec3(cx + hx, cy + hy, cz - hz), color);
+
+    // +X (right)
+    addQuad(data,
+        hc::Vec3(cx + hx, cy - hy, cz + hz),
+        hc::Vec3(cx + hx, cy - hy, cz - hz),
+        hc::Vec3(cx + hx, cy + hy, cz - hz),
+        hc::Vec3(cx + hx, cy + hy, cz + hz), color);
+
+    // -X (left)
+    addQuad(data,
+        hc::Vec3(cx - hx, cy - hy, cz - hz),
+        hc::Vec3(cx - hx, cy - hy, cz + hz),
+        hc::Vec3(cx - hx, cy + hy, cz + hz),
+        hc::Vec3(cx - hx, cy + hy, cz - hz), color);
 }
 
 bool buildRenderResources() {
@@ -136,66 +203,66 @@ bool buildRenderResources() {
 
     gProgram = program;
     gMvpLocation = glGetUniformLocation(gProgram, "uMVP");
-    if (gMvpLocation < 0) {
-        HC_LOGE("Uniform 'uMVP' not found");
-    }
 
     std::vector<GLfloat> vertices;
 
-    // --- Ground grid at y = -1.0 ---
-    const float y = -1.0f;
-    const float extent = 5.0f;
-    const hc::Vec3 gridColor(0.25f, 0.28f, 0.35f);
-    const hc::Vec3 xAxisColor(0.80f, 0.20f, 0.20f);
-    const hc::Vec3 zAxisColor(0.20f, 0.40f, 0.90f);
+    // --- Ground plane ---
+    addQuad(vertices,
+        hc::Vec3(-60.0f, 0.0f,  60.0f),
+        hc::Vec3( 60.0f, 0.0f,  60.0f),
+        hc::Vec3( 60.0f, 0.0f, -60.0f),
+        hc::Vec3(-60.0f, 0.0f, -60.0f),
+        hc::Vec3(0.20f, 0.42f, 0.18f));
 
-    for (int i = -5; i <= 5; ++i) {
-        float f = static_cast<float>(i);
-        // Line parallel to Z (varies in Z, fixed X)
-        hc::Vec3 cZ = (i == 0) ? zAxisColor : gridColor;
-        pushLine(vertices, hc::Vec3(f, y, -extent), hc::Vec3(f, y, extent), cZ);
+    // --- Road ---
+    addQuad(vertices,
+        hc::Vec3(-2.5f, 0.01f,  60.0f),
+        hc::Vec3( 2.5f, 0.01f,  60.0f),
+        hc::Vec3( 2.5f, 0.01f, -60.0f),
+        hc::Vec3(-2.5f, 0.01f, -60.0f),
+        hc::Vec3(0.15f, 0.15f, 0.18f));
 
-        // Line parallel to X (varies in X, fixed Z)
-        hc::Vec3 cX = (i == 0) ? xAxisColor : gridColor;
-        pushLine(vertices, hc::Vec3(-extent, y, f), hc::Vec3(extent, y, f), cX);
+    // --- Road center dashes ---
+    for (int z = -56; z <= 56; z += 8) {
+        float z0 = static_cast<float>(z);
+        float z1 = z0 + 3.0f;
+        addQuad(vertices,
+            hc::Vec3(-0.15f, 0.02f, z1),
+            hc::Vec3( 0.15f, 0.02f, z1),
+            hc::Vec3( 0.15f, 0.02f, z0),
+            hc::Vec3(-0.15f, 0.02f, z0),
+            hc::Vec3(0.95f, 0.95f, 0.95f));
     }
 
-    gGridVertexCount = static_cast<GLsizei>(vertices.size() / 6);
+    // --- Buildings, left side (X ≈ -9) ---
+    addBox(vertices, hc::Vec3(-9.0f, 4.0f,  20.0f), hc::Vec3(6.0f,  8.0f, 4.0f),
+           hc::Vec3(0.65f, 0.55f, 0.42f));
+    addBox(vertices, hc::Vec3(-9.0f, 3.0f,  10.0f), hc::Vec3(5.0f,  6.0f, 4.0f),
+           hc::Vec3(0.60f, 0.50f, 0.38f));
+    addBox(vertices, hc::Vec3(-9.0f, 5.0f,  30.0f), hc::Vec3(6.0f, 10.0f, 4.0f),
+           hc::Vec3(0.70f, 0.60f, 0.45f));
+    addBox(vertices, hc::Vec3(-9.0f, 4.0f, -10.0f), hc::Vec3(5.0f,  8.0f, 4.0f),
+           hc::Vec3(0.55f, 0.45f, 0.35f));
+    addBox(vertices, hc::Vec3(-9.0f, 3.0f, -20.0f), hc::Vec3(6.0f,  6.0f, 4.0f),
+           hc::Vec3(0.60f, 0.50f, 0.40f));
 
-    // --- 3D pyramid sitting on the grid ---
-    hc::Vec3 apex(0.0f, 0.7f, 0.0f);
-    hc::Vec3 b0(-0.8f, y, -0.8f);
-    hc::Vec3 b1( 0.8f, y, -0.8f);
-    hc::Vec3 b2( 0.8f, y,  0.8f);
-    hc::Vec3 b3(-0.8f, y,  0.8f);
+    // --- Buildings, right side (X ≈ +9) ---
+    addBox(vertices, hc::Vec3( 9.0f, 3.5f,   5.0f), hc::Vec3(6.0f,  7.0f, 4.0f),
+           hc::Vec3(0.70f, 0.55f, 0.42f));
+    addBox(vertices, hc::Vec3( 9.0f, 5.0f,  15.0f), hc::Vec3(5.0f, 10.0f, 4.0f),
+           hc::Vec3(0.60f, 0.50f, 0.38f));
+    addBox(vertices, hc::Vec3( 9.0f, 4.0f,  25.0f), hc::Vec3(6.0f,  8.0f, 4.0f),
+           hc::Vec3(0.65f, 0.55f, 0.45f));
+    addBox(vertices, hc::Vec3( 9.0f, 4.5f, -15.0f), hc::Vec3(5.0f,  9.0f, 4.0f),
+           hc::Vec3(0.55f, 0.45f, 0.35f));
+    addBox(vertices, hc::Vec3( 9.0f, 3.0f, -25.0f), hc::Vec3(6.0f,  6.0f, 4.0f),
+           hc::Vec3(0.60f, 0.50f, 0.40f));
 
-    hc::Vec3 blue(0.06f, 0.45f, 1.0f);
-    hc::Vec3 cyan(0.15f, 0.65f, 1.0f);
-    hc::Vec3 steel(0.35f, 0.50f, 0.75f);
-    hc::Vec3 silver(0.55f, 0.65f, 0.80f);
-
-    // Front (+Z)
-    pushVertex(vertices, b3, blue);
-    pushVertex(vertices, b2, blue);
-    pushVertex(vertices, apex, blue);
-
-    // Right (+X)
-    pushVertex(vertices, b2, cyan);
-    pushVertex(vertices, b1, cyan);
-    pushVertex(vertices, apex, cyan);
-
-    // Back (-Z)
-    pushVertex(vertices, b1, steel);
-    pushVertex(vertices, b0, steel);
-    pushVertex(vertices, apex, steel);
-
-    // Left (-X)
-    pushVertex(vertices, b0, silver);
-    pushVertex(vertices, b3, silver);
-    pushVertex(vertices, apex, silver);
+    // --- Player character (electric blue block) ---
+    addBox(vertices, hc::Vec3(0.0f, 0.5f, 0.0f), hc::Vec3(0.8f, 1.0f, 0.8f),
+           hc::Vec3(0.06f, 0.45f, 1.0f));
 
     gTotalVertexCount = static_cast<GLsizei>(vertices.size() / 6);
-    gPyramidVertexCount = gTotalVertexCount - gGridVertexCount;
 
     glGenVertexArrays(1, &gVao);
     glBindVertexArray(gVao);
@@ -209,16 +276,12 @@ bool buildRenderResources() {
 
     const GLsizei stride = static_cast<GLsizei>(6 * sizeof(GLfloat));
 
-    // location 0: aPosition
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, nullptr);
 
-    // location 1: aColor
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(
-        1, 3, GL_FLOAT, GL_FALSE, stride,
-        reinterpret_cast<const void*>(3 * sizeof(GLfloat))
-    );
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void*>(3 * sizeof(GLfloat)));
 
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -233,38 +296,35 @@ extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_heartcity_unlimitedlife_NativeBridge_onSurfaceCreated(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/
-) {
+    JNIEnv* /*env*/, jobject /*thiz*/) {
     gProgram = 0;
     gVao = 0;
     gVbo = 0;
     gMvpLocation = -1;
-    gGridVertexCount = 0;
-    gPyramidVertexCount = 0;
     gTotalVertexCount = 0;
 
-    glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
+    // Sky
+    glClearColor(0.42f, 0.62f, 0.85f, 1.0f);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
+
+    // Camera follows the player (target stays fixed for now; movement comes later)
+    gCamera.setTarget(hc::Vec3(0.0f, 1.0f, 0.0f));
 
     if (buildRenderResources()) {
         const char* glVersion =
             reinterpret_cast<const char*>(glGetString(GL_VERSION));
-        HC_LOGI("Native 3D renderer initialised (GLES %s)",
+        HC_LOGI("Village renderer initialised (GLES %s)",
                 glVersion ? glVersion : "unknown");
     } else {
-        HC_LOGE("Native 3D renderer failed to initialise");
+        HC_LOGE("Village renderer failed to initialise");
     }
 }
 
 JNIEXPORT void JNICALL
 Java_com_heartcity_unlimitedlife_NativeBridge_onSurfaceChanged(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/,
-    jint width,
-    jint height
-) {
+    JNIEnv* /*env*/, jobject /*thiz*/,
+    jint width, jint height) {
     if (width <= 0 || height <= 0) return;
     gViewportWidth = width;
     gViewportHeight = height;
@@ -273,9 +333,19 @@ Java_com_heartcity_unlimitedlife_NativeBridge_onSurfaceChanged(
 
 JNIEXPORT void JNICALL
 Java_com_heartcity_unlimitedlife_NativeBridge_onDrawFrame(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/
-) {
+    JNIEnv* /*env*/, jobject /*thiz*/) {
+    // Consume any pending touch input (thread-safe).
+    float yawDelta   = gPendingYawDelta.exchange(0.0f);
+    float pitchDelta = gPendingPitchDelta.exchange(0.0f);
+    float zoomDelta  = gPendingZoomDelta.exchange(0.0f);
+
+    if (yawDelta != 0.0f || pitchDelta != 0.0f) {
+        gCamera.rotate(yawDelta, pitchDelta);
+    }
+    if (zoomDelta != 0.0f) {
+        gCamera.zoom(zoomDelta);
+    }
+
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     if (gProgram == 0 || gVao == 0 || gTotalVertexCount == 0) {
@@ -286,15 +356,10 @@ Java_com_heartcity_unlimitedlife_NativeBridge_onDrawFrame(
         ? (static_cast<float>(gViewportWidth) / static_cast<float>(gViewportHeight))
         : (16.0f / 9.0f);
 
-    const float fovRadians = 60.0f * 3.14159265f / 180.0f;
-    hc::Mat4 proj = hc::perspective(fovRadians, aspect, 0.1f, 100.0f);
-    hc::Mat4 view = hc::lookAt(
-        hc::Vec3(0.0f, 2.2f, 5.5f),
-        hc::Vec3(0.0f, -0.2f, 0.0f),
-        hc::Vec3(0.0f, 1.0f, 0.0f)
-    );
+    hc::Mat4 proj  = gCamera.getProjectionMatrix(aspect);
+    hc::Mat4 view  = gCamera.getViewMatrix();
     hc::Mat4 model = hc::identity();
-    hc::Mat4 mvp = hc::multiply(proj, hc::multiply(view, model));
+    hc::Mat4 mvp   = hc::multiply(proj, hc::multiply(view, model));
 
     glUseProgram(gProgram);
     if (gMvpLocation >= 0) {
@@ -302,17 +367,26 @@ Java_com_heartcity_unlimitedlife_NativeBridge_onDrawFrame(
     }
 
     glBindVertexArray(gVao);
-
-    // Draw ground grid (lines)
-    glDrawArrays(GL_LINES, 0, gGridVertexCount);
-
-    // Draw pyramid (triangles)
-    glDrawArrays(GL_TRIANGLES, gGridVertexCount, gPyramidVertexCount);
-
+    glDrawArrays(GL_TRIANGLES, 0, gTotalVertexCount);
     glBindVertexArray(0);
     glUseProgram(0);
 
     logGlError("onDrawFrame");
+}
+
+JNIEXPORT void JNICALL
+Java_com_heartcity_unlimitedlife_NativeBridge_onTouchRotate(
+    JNIEnv* /*env*/, jobject /*thiz*/,
+    jfloat deltaX, jfloat deltaY) {
+    gPendingYawDelta.fetch_add(deltaX);
+    gPendingPitchDelta.fetch_add(deltaY);
+}
+
+JNIEXPORT void JNICALL
+Java_com_heartcity_unlimitedlife_NativeBridge_onTouchZoom(
+    JNIEnv* /*env*/, jobject /*thiz*/,
+    jfloat deltaZoom) {
+    gPendingZoomDelta.fetch_add(deltaZoom);
 }
 
 }  // extern "C"
