@@ -11,24 +11,24 @@ GLuint gVao              = 0;
 GLuint gVbo              = 0;
 GLint  gPositionLocation = -1;
 
-// GLSL ES 3.00 shaders. The version directive must be the very first
-// non-comment line, matching the ES 3.0 context requested in Kotlin.
-const char* kVertexShaderSource = R"glsl(
-#version 300 es
-layout(location = 0) in vec3 aPosition;
-void main() {
-    gl_Position = vec4(aPosition, 1.0);
-}
-)glsl";
+// IMPORTANT: #version 300 es MUST be the very first bytes of the shader.
+// A leading newline (as in a raw string literal starting with \n) causes
+// some Android GPU drivers to reject the shader. Use string concatenation
+// so the first byte is '#'.
+const char* kVertexShaderSource =
+    "#version 300 es\n"
+    "layout(location = 0) in vec3 aPosition;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(aPosition, 1.0);\n"
+    "}\n";
 
-const char* kFragmentShaderSource = R"glsl(
-#version 300 es
-precision mediump float;
-out vec4 fragColor;
-void main() {
-    fragColor = vec4(0.06, 0.45, 1.0, 1.0);
-}
-)glsl";
+const char* kFragmentShaderSource =
+    "#version 300 es\n"
+    "precision mediump float;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    fragColor = vec4(0.06, 0.45, 1.0, 1.0);\n"
+    "}\n";
 
 GLuint compileShader(GLenum type, const char* source) {
     GLuint shader = glCreateShader(type);
@@ -94,6 +94,13 @@ GLuint linkProgram(GLuint vertexShader, GLuint fragmentShader) {
     return program;
 }
 
+void logGlError(const char* where) {
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        HC_LOGE("GL error at %s: 0x%04x", where, static_cast<unsigned>(err));
+    }
+}
+
 bool buildRenderResources() {
     GLuint vertexShader = compileShader(GL_VERTEX_SHADER, kVertexShaderSource);
     if (vertexShader == 0) return false;
@@ -146,6 +153,8 @@ bool buildRenderResources() {
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
+    logGlError("buildRenderResources");
+
     return true;
 }
 
@@ -166,7 +175,8 @@ Java_com_heartcity_unlimitedlife_NativeBridge_onSurfaceCreated(
     gVbo              = 0;
     gPositionLocation = -1;
 
-    glClearColor(0.02f, 0.02f, 0.04f, 1.0f);
+    // Slightly brighter than pure black so we can see the GL surface is alive.
+    glClearColor(0.05f, 0.05f, 0.10f, 1.0f);
 
     if (buildRenderResources()) {
         const char* glVersion =
@@ -205,6 +215,8 @@ Java_com_heartcity_unlimitedlife_NativeBridge_onDrawFrame(
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
     glUseProgram(0);
+
+    logGlError("onDrawFrame");
 }
 
 }  // extern "C"
