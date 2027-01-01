@@ -1,0 +1,22 @@
+# Gradle
+.gradle/
+build/
+
+# Native / NDK build output
+.cxx/
+.externalNativeBuild/
+
+# Android Studio / IDE
+.idea/
+*.iml
+
+# Local machine configuration
+local.properties
+
+# Build artifacts (delivered via GitHub Actions artifacts, not source control)
+*.apk
+*.aab
+
+# OS / editor noise
+.DS_Store
+*.swp
